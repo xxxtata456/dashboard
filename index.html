@@ -1153,12 +1153,20 @@ async function driveFetch(url){
   return res;
 }
 
-window.onload = () => {
-  populateCustomerSelect();
-  if(typeof google === 'undefined' || !google.accounts){
-    document.getElementById('gateStatus').textContent = '無法載入 Google 登入元件（可能被廣告攔截或網路問題），請重新整理頁面。';
-    return;
-  }
+const BUILD_TAG = 'v4-20261128';
+function showFatal(msg){
+  // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
+  const dash = document.getElementById('dash');
+  if(dash && dash.style.display === 'block') showError(msg);
+  else { const g = document.getElementById('gateStatus'); if(g) g.textContent = msg; }
+}
+window.addEventListener('error', (e) => { showFatal(`網頁發生錯誤：${e.message || '未知錯誤'}（${BUILD_TAG}）`); });
+window.addEventListener('unhandledrejection', (e) => { showFatal(`網頁發生錯誤：${(e.reason && e.reason.message) || e.reason || '未知錯誤'}（${BUILD_TAG}）`); });
+
+// Google 登入元件可能比頁面慢載入：onload 先試一次，按登入時發現還沒好會再試，不會因為載入時機就永遠沒反應
+function initTokenClientOnce(){
+  if(tokenClient) return true;
+  if(typeof google === 'undefined' || !google.accounts || !google.accounts.oauth2) return false;
   tokenClient = google.accounts.oauth2.initTokenClient({
     client_id: CLIENT_ID,
     scope: SCOPES,
@@ -1180,9 +1188,19 @@ window.onload = () => {
       document.getElementById('gateStatus').textContent = '登入視窗被關閉或被瀏覽器擋住，請再試一次。';
     }
   });
+  return true;
+}
+
+window.onload = () => {
+  try{ populateCustomerSelect(); }catch(e){ console.error(e); showFatal(`初始化客戶選單失敗：${e.message}（${BUILD_TAG}）`); }
+  initTokenClientOnce();
 
   document.getElementById('loginBtn').addEventListener('click', () => {
-    document.getElementById('gateStatus').textContent = '正在開啟 Google 登入…';
+    if(!initTokenClientOnce()){
+      showFatal('Google 登入元件尚未載入（網路較慢或被擋住），請稍候再按一次；若一直如此請重新整理頁面，或確認瀏覽器沒有擋 accounts.google.com。');
+      return;
+    }
+    document.getElementById('gateStatus').textContent = '正在開啟 Google 登入…（若沒有跳出視窗，請檢查瀏覽器是否擋了彈出視窗）';
     tokenClient.requestAccessToken();
   });
 
@@ -2217,23 +2235,4 @@ function render(shipments, orders, isAggregate){
 
     // ---- 資料健檢：單價異常變動（不限活躍/休眠，只要有價格紀錄就檢查）----
     // 拿「最新一次的單價」跟「上一次不同的單價」比，變動超過門檻就列出來，可能是打錯字，也可能是真的調價，都值得看一眼
-    const PRICE_CHANGE_THRESHOLD = 15; // %
-    const priceAnomalyItems = products
-      .filter(p => p.priceChangePct !== null && Math.abs(p.priceChangePct) >= PRICE_CHANGE_THRESHOLD)
-      .sort((a,b) => Math.abs(b.priceChangePct) - Math.abs(a.priceChangePct));
-
-    // ---- 資料健檢：有訂數量但沒填單價的訂單列，會讓業績/金額類統計悄悄少算 ----
-    const priceMissingItems = products
-      .filter(p => p.priceMissingCount > 0)
-      .sort((a,b) => b.priceMissingQty - a.priceMissingQty);
-
-    let watchHtml = '';
-    if(surgeItems.length > 0){
-      watchHtml += `
-        <div class="watchlist-block" style="border-color:var(--jade); border-left-color:var(--jade);">
-          <div class="watchlist-title" style="color:var(--jade);">📈 用量異常增加（${surgeItems.length}）</div>
-          ${surgeItems.map(p => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
    
