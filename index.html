@@ -389,6 +389,8 @@
     <div class="empty">讀取中…</div>
   </div>
 
+  <div id="dateReviewBlock"></div>
+
   <div class="main-tabs">
     <button class="main-tab active" id="mainTabRevenue" onclick="switchMainTab('revenue')">業績金額</button>
     <button class="main-tab" id="mainTabQty" onclick="switchMainTab('qty')">產品分析</button>
@@ -470,6 +472,12 @@
       <h2>資料來源檔案對照</h2>
     </div>
     <div class="ledger" id="settingsSourceFilesList"></div>
+
+    <div class="section-title" style="margin-top:24px;">
+      <span class="num">F</span>
+      <h2>日期修正紀錄</h2>
+    </div>
+    <div class="ledger" id="settingsDateFixList"></div>
   </div>
 
   <div class="foot">
@@ -702,6 +710,147 @@ function confirmPriceAck(idx){
   rerender();
 }
 
+/* ===== 日期異常人工審核 =====
+   「出貨日期比訂單日期早超過 SHIP_BEFORE_ORDER_DAYS 天」→ 一定有一邊打錯。
+   - 該出貨欄的表頭日期跟前後欄順序對不上 → 判定為「出貨欄表頭日期打錯」，建議改成該欄訂單日期的中位數
+   - 否則 → 判定為「訂單日期打錯」，建議改成該筆訂單最早的出貨日
+   使用者確認後，修正值存在瀏覽器，之後每次讀取都會套用，且不再顯示；也可選「維持原樣」（記為 null，同樣不再提醒）。
+   key 格式：客戶名::H::出貨欄表頭文字 ／ 客戶名::R::代碼|品名|原訂單日期|訂數量|單價 */
+const SHIP_BEFORE_ORDER_DAYS = 14;
+const DATE_FIX_KEY = 'dashboard_dateFixes_v1';
+function loadDateFixes(){
+  try{ const raw = localStorage.getItem(DATE_FIX_KEY); return raw ? JSON.parse(raw) : {}; }catch(e){ return {}; }
+}
+function saveDateFixes(obj){
+  try{ localStorage.setItem(DATE_FIX_KEY, JSON.stringify(obj)); }catch(e){ console.warn('無法儲存日期修正', e); }
+}
+const hasOwn = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
+
+// 依已確認的修正值，產生「修正後」的出貨／訂單陣列（不改動原始資料，所以隨時可以取消修正）
+function applyDateFixes(shipments, orders){
+  const fixes = loadDateFixes();
+  if(Object.keys(fixes).length === 0) return { shipments, orders };
+  const ship2 = shipments.map(s => {
+    let o = s;
+    const hk = `${s.customerLabel}::H::${s.headerText}`;
+    const rk = `${s.customerLabel}::R::${s.rowKey}`;
+    const hd = (s.headerText && fixes[hk]) ? parseISO(fixes[hk]) : null;
+    if(hd) o = { ...o, dateObj: hd, date: fmtDateShort(hd), monthKey: monthKeyOf(hd) };
+    const rd = fixes[rk] ? parseISO(fixes[rk]) : null;
+    if(rd) o = { ...o, orderDateObj: rd };
+    return o;
+  });
+  const lastShip = new Map();
+  ship2.forEach(s => {
+    if(!s.dateObj) return;
+    const k = `${s.customerLabel}::${s.rowKey}`;
+    if(!lastShip.has(k) || s.dateObj > lastShip.get(k)) lastShip.set(k, s.dateObj);
+  });
+  const ord2 = orders.map(o => {
+    let r = o;
+    const rd = fixes[`${o.customerLabel}::R::${o.rowKey}`] ? parseISO(fixes[`${o.customerLabel}::R::${o.rowKey}`]) : null;
+    if(rd) r = { ...r, dateObj: rd, date: fmtDateShort(rd), monthKey: monthKeyOf(rd) };
+    const l = lastShip.get(`${o.customerLabel}::${o.rowKey}`);
+    if(l) r = { ...r, lastShipDateObj: l };
+    return r;
+  });
+  return { shipments: ship2, orders: ord2 };
+}
+
+let currentDateReviewItems = [];
+function detectDateAnomalies(shipments){
+  const fixes = loadDateFixes();
+  const byHeader = new Map(), byRow = new Map();
+  shipments.forEach(s => {
+    if(s.headerText){ const k = `${s.customerLabel}::H::${s.headerText}`; (byHeader.get(k) || byHeader.set(k, []).get(k)).push(s); }
+    const k2 = `${s.customerLabel}::R::${s.rowKey}`; (byRow.get(k2) || byRow.set(k2, []).get(k2)).push(s);
+  });
+  const items = new Map();
+  shipments.forEach(s => {
+    if(!s.orderDateObj || !s.dateObj) return;
+    const gap = Math.round((s.orderDateObj - s.dateObj) / 86400000);
+    if(gap <= SHIP_BEFORE_ORDER_DAYS) return;
+    if(s.headerText && s.headerConsistent === false){
+      const k = `${s.customerLabel}::H::${s.headerText}`;
+      if(hasOwn(fixes, k) || items.has(k)) return;
+      const grp = byHeader.get(k);
+      const ods = grp.map(x => x.orderDateObj).filter(Boolean).sort((a,b) => a-b);
+      const med = ods.length ? ods[Math.floor(ods.length/2)] : null;
+      const amt = grp.reduce((t,x) => t + x.amount, 0);
+      items.set(k, { type:'header', key:k, amount:amt,
+        suggested: med ? fmtISO(med) : '',
+        title: `${s.customerLabel}｜出貨欄 ${s.colLetter || ''}（表頭「${s.headerText}」）`,
+        detail: `表頭日期 ${s.date}，但前後欄的日期順序對不上；該欄 ${grp.length} 筆出貨（合計 ${fmtInt(amt)} đ），其中對應的訂單日期比出貨日晚了 ${gap} 天，疑似表頭日期打錯。` });
+    } else {
+      const k = `${s.customerLabel}::R::${s.rowKey}`;
+      if(hasOwn(fixes, k) || items.has(k)) return;
+      const grp = byRow.get(k);
+      const first = grp.reduce((m,x) => (x.dateObj && (!m || x.dateObj < m)) ? x.dateObj : m, null);
+      const amt = grp.reduce((t,x) => t + x.amount, 0);
+      items.set(k, { type:'order', key:k, amount:amt,
+        suggested: first ? fmtISO(first) : '',
+        title: `${s.customerLabel}｜${s.name || s.code}（${s.code || '無代碼'}）`,
+        detail: `${s.src === 'archive' ? '歷史分頁' : '主分頁'}第 ${s.rowNo} 列：訂單日期 ${fmtDateShort(s.orderDateObj)}，但最早出貨日是 ${first ? fmtDateShort(first) : '—'}（出貨比訂單早 ${gap} 天），疑似訂單日期打錯。` });
+    }
+  });
+  return Array.from(items.values()).sort((a,b) => (a.type === b.type ? b.amount - a.amount : (a.type === 'header' ? -1 : 1)));
+}
+
+function renderDateReview(shipments){
+  const el = document.getElementById('dateReviewBlock');
+  const items = detectDateAnomalies(shipments);
+  currentDateReviewItems = items;
+  if(items.length === 0){ el.innerHTML = ''; return; }
+  const inputStyle = 'background:var(--surface-2); color:var(--ink); border:1px solid var(--line); border-radius:4px; padding:4px 6px; font-size:12px; color-scheme:dark;';
+  el.innerHTML = `
+    <div class="watchlist-block" style="border-color:var(--brass); border-left-color:var(--brass); margin-top:28px;">
+      <div class="watchlist-title" style="color:var(--brass);">🛠 日期異常待人工審核（${items.length}）</div>
+      ${items.map((it, idx) => `
+        <div class="watch-row" style="grid-template-columns:1fr;">
+          <div>
+            <div class="w-name">${escapeHtml(it.title)}</div>
+            <div class="w-code">${escapeHtml(it.detail)}</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="w-code">${it.type === 'header' ? '正確的出貨日期' : '正確的訂單日期'}</span>
+            <input type="date" id="dateFix_${idx}" value="${escapeHtml(it.suggested)}" style="${inputStyle}">
+            <button class="delist-btn" onclick="confirmDateFix(${idx})">確認修正</button>
+            <button class="delist-btn" onclick="dismissDateFix(${idx})">維持原樣</button>
+          </div>
+        </div>`).join('')}
+    </div>`;
+}
+
+function confirmDateFix(idx){
+  const it = currentDateReviewItems[idx];
+  if(!it) return;
+  const input = document.getElementById('dateFix_' + idx);
+  const v = input ? input.value : '';
+  if(!parseISO(v)){ alert('請先選擇正確的日期'); return; }
+  const fixes = loadDateFixes();
+  fixes[it.key] = v;
+  saveDateFixes(fixes);
+  rerender();
+}
+function dismissDateFix(idx){
+  const it = currentDateReviewItems[idx];
+  if(!it) return;
+  const fixes = loadDateFixes();
+  fixes[it.key] = null; // 確認日期沒錯，維持原樣、不再提醒
+  saveDateFixes(fixes);
+  rerender();
+}
+let currentDateFixKeys = [];
+function undoDateFix(idx){
+  const k = currentDateFixKeys[idx];
+  if(k === undefined) return;
+  const fixes = loadDateFixes();
+  delete fixes[k];
+  saveDateFixes(fixes);
+  rerender();
+  renderSettingsPanel();
+}
+
 /* 停止合作客戶：預設值寫在 CUSTOMERS[].inactive，但也可以在「設定管理」面板裡直接勾選切換，
    切換的結果存在這裡（覆寫預設值），不用每次都要改程式碼 */
 const INACTIVE_OVERRIDE_KEY = 'dashboard_inactiveOverride_v1';
@@ -904,6 +1053,28 @@ function renderSettingsPanel(){
         </div>`;
     }).join('');
   }
+
+  // ---- F. 日期修正紀錄 ----
+  const fixEntries = Object.entries(loadDateFixes());
+  currentDateFixKeys = fixEntries.map(([k]) => k);
+  const fixEl = document.getElementById('settingsDateFixList');
+  fixEl.innerHTML = fixEntries.length === 0
+    ? '<div class="empty">目前沒有日期修正紀錄</div>'
+    : fixEntries.map(([k, v], idx) => {
+        const parts = k.split('::');
+        const label = parts[0], type = parts[1], rest = parts.slice(2).join('::');
+        let what;
+        if(type === 'H') what = `出貨欄表頭「${rest}」`;
+        else { const [code, name, od] = rest.split('|'); what = `${code} ${name}｜原訂單日期 ${od}`; }
+        return `
+          <div class="watch-row">
+            <div>
+              <div class="w-name">${escapeHtml(what)}</div>
+              <div class="w-code">客戶：${escapeHtml(label)}　→　${v ? '改為 ' + escapeHtml(v) : '確認無誤，維持原樣'}</div>
+            </div>
+            <button class="delist-btn" onclick="undoDateFix(${idx})">取消修正</button>
+          </div>`;
+      }).join('');
 }
 
 /* 依已保存的順序（若有）排列下拉選單，若尚未存過排序則用原始順序 */
@@ -1026,10 +1197,71 @@ let lastData = null; // 最近一次讀到的資料，供「確認／復原」�
 function setLoading(on){ document.body.classList.toggle('is-loading', on); }
 function rerender(){ if(lastData) render(lastData.shipments, lastData.orders, lastData.isAggregate); }
 
+/* 歷史分頁（例如「訂單追蹤表2023-2025」）：長表格式，每一列是「一筆出貨」（訂單資訊＋出貨日期＋出貨數量）。
+   與主分頁的重疊期間以主分頁為準：只併入「主分頁最早出貨月份之前」的出貨；訂單則排除與主分頁相同的（避免重複計算） */
+const isArchiveSheet = (n) => /訂單追蹤表\s*20\d{2}/.test(n);
+const SUBTOTAL_RE = /^\s*(合計|合计|總計|总计|小計|小计|total|subtotal|sub-total|tổng)/i;
+
+function parseArchiveSheet(rows){
+  let hi = -1, header = null;
+  for(let i=0; i<Math.min(rows.length, 15); i++){
+    const row = rows[i].map(c => String(c));
+    if(row.some(c => c.includes('訂單號碼') || c.includes('代碼'))){ hi = i; header = row; break; }
+  }
+  if(hi === -1) throw new Error('找不到標題列');
+  const find = (ks) => { for(let i=0; i<header.length; i++){ if(ks.some(k => header[i].includes(k))) return i; } return -1; };
+  const cDate = find(['訂單日期','NN','日期進']), cCode = find(['代碼']), cName = find(['Tên hàng','品名']);
+  const cPrice = find(['GIA','單價']), cQty = find(['SLĐ','訂數量']), cShipDate = find(['出貨日期']);
+  let cShipQty = header.findIndex(c => c.trim() === '數量'); // 「訂數量」也含「數量」，所以要完全相符
+  if(cShipQty < 0 && cShipDate >= 0) cShipQty = cShipDate + 1;
+  if(cShipDate < 0 || cShipQty < 0) throw new Error('找不到「出貨日期／數量」欄位');
+  const num = (v) => parseFloat(String(v).replace(/,/g,'')) || 0;
+  const shipments = [], orderMap = new Map();
+  for(let i=hi+1; i<rows.length; i++){
+    const row = rows[i];
+    const code = cCode >= 0 ? String(row[cCode]||'').trim() : '';
+    const name = cName >= 0 ? String(row[cName]||'').trim() : '';
+    if(!code && !name) continue;
+    if(SUBTOTAL_RE.test(name) || SUBTOTAL_RE.test(code)) continue;
+    const price = cPrice >= 0 ? num(row[cPrice]) : 0;
+    const qty = cQty >= 0 ? num(row[cQty]) : 0;
+    const shipQty = num(row[cShipQty]);
+    const od = cDate >= 0 ? toDateObj(row[cDate]) : null;
+    const sd = toDateObj(row[cShipDate]);
+    const rowKey = `${code}|${name}|${od ? fmtISO(od) : ''}|${qty}|${price}`;
+    if(shipQty > 0 && sd){
+      shipments.push({ code, name, price, qty: shipQty, amount: price * shipQty, date: fmtDateShort(sd), dateObj: sd, monthKey: monthKeyOf(sd),
+        orderDateObj: od, headerText: null, headerConsistent: true, colLetter: '', rowNo: i+1, rowKey, src: 'archive' });
+    }
+    if(od){
+      const o = orderMap.get(rowKey);
+      if(!o) orderMap.set(rowKey, { code, name, price, qty, owed: 0, date: fmtDateShort(od), monthKey: monthKeyOf(od), dateObj: od,
+        lastShipDateObj: sd || null, rowKey, rowNo: i+1, src: 'archive' }); // 歷史訂單一律視為已結清（owed=0），不進待出貨清單
+      else if(sd && (!o.lastShipDateObj || sd > o.lastShipDateObj)) o.lastShipDateObj = sd;
+    }
+  }
+  return { shipments, orders: Array.from(orderMap.values()) };
+}
+
+function mergeArchive(main, arch){
+  const base = main.shipments.filter(s => s.dateObj && s.headerConsistent !== false);
+  if(base.length === 0) return { addedShipments: 0, addedOrders: 0, cutoff: null };
+  let min = base[0].dateObj;
+  base.forEach(s => { if(s.dateObj < min) min = s.dateObj; });
+  const cutoff = new Date(min.getFullYear(), min.getMonth(), 1);
+  const mainKeys = new Set(main.orders.map(o => o.rowKey));
+  const sh = arch.shipments.filter(s => s.dateObj < cutoff);
+  const od = arch.orders.filter(o => o.dateObj < cutoff && !mainKeys.has(o.rowKey));
+  main.shipments.push(...sh);
+  main.orders.push(...od);
+  return { addedShipments: sh.length, addedOrders: od.length, cutoff };
+}
+
 function parseWorkbookFor(c, buf){
   const workbook = XLSX.read(buf, {type:'array', cellDates:true});
   const warnings = [];
-  let sheetName = workbook.SheetNames.find(n => n.includes(SHEET_NAME_HINT));
+  let sheetName = workbook.SheetNames.find(n => n.trim() === SHEET_NAME_HINT)
+    || workbook.SheetNames.find(n => n.includes(SHEET_NAME_HINT) && !isArchiveSheet(n));
   if(!sheetName){
     sheetName = workbook.SheetNames[0];
     warnings.push(`找不到含「${SHEET_NAME_HINT}」的分頁，改讀第一個分頁「${sheetName}」`);
@@ -1040,7 +1272,23 @@ function parseWorkbookFor(c, buf){
   applyCodeAliases(shipments, c.codeAliases);
   orders.forEach(it => it.customerLabel = c.label);
   shipments.forEach(it => it.customerLabel = c.label);
-  return { orders, shipments, warnings: [...warnings, ...w2] };
+  const result = { orders, shipments, warnings: [...warnings, ...w2] };
+
+  const archName = workbook.SheetNames.find(n => n !== sheetName && isArchiveSheet(n));
+  if(archName){
+    try{
+      const arows = XLSX.utils.sheet_to_json(workbook.Sheets[archName], {header:1, defval:''});
+      const arch = parseArchiveSheet(arows);
+      applyCodeAliases(arch.orders, c.codeAliases);
+      applyCodeAliases(arch.shipments, c.codeAliases);
+      arch.orders.forEach(it => it.customerLabel = c.label);
+      arch.shipments.forEach(it => it.customerLabel = c.label);
+      mergeArchive(result, arch);
+    }catch(e){
+      result.warnings.push(`歷史分頁「${archName}」讀取失敗，未併入：${e.message || e}`);
+    }
+  }
+  return result;
 }
 
 async function ensureToken(){
@@ -1195,6 +1443,10 @@ function applyCodeAliases(records, aliases){
   });
 }
 
+/* 分隔線後面「不是出貨日期、也不該當成出貨」的欄位表頭關鍵字：這些欄只是 Excel 裡用來結清還欠的調整欄
+   （例如「特殊扣除」＝差額結清或取消訂單，還欠公式 = 訂數量 − SUM(出貨欄…特殊扣除)），不是實際出貨，所以不計入業績，也不跳提醒 */
+const IGNORED_SHIP_HEADERS = ['特殊扣除'];
+
 function parseLedger(rows){
   let headerRowIdx = -1;
   let headerRow = null;
@@ -1232,11 +1484,30 @@ function parseLedger(rows){
   if(colDivider >= 0){
     for(let c = colDivider+1; c < headerRow.length; c++){
       const d = toDateObj(headerRaw[c]);
-      if(!d && String(headerRow[c]).trim() !== '') unparsedHeaders.push(String(headerRow[c]).trim());
+      if(!d && String(headerRow[c]).trim() !== '' && !IGNORED_SHIP_HEADERS.some(k => String(headerRow[c]).includes(k))) unparsedHeaders.push(String(headerRow[c]).trim());
       if(d){
-        shipCols.push({ idx:c, dateObj:d, monthKey:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`, dateStr: fmtDateShort(d) });
+        shipCols.push({ idx:c, dateObj:d, monthKey:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`, dateStr: fmtDateShort(d), headerText: (headerRaw[c] instanceof Date) ? fmtDateShort(d) : String(headerRow[c]).trim(), colLetter: colLetter(c) });
       }
     }
+  }
+
+  // 每個出貨欄的表頭日期，跟前後欄的日期順序是否吻合（用來判斷「出貨早於訂單很多」是表頭打錯，還是訂單日期打錯）
+  {
+    let desc = 0, asc = 0;
+    for(let k=1; k<shipCols.length; k++){
+      if(shipCols[k].dateObj < shipCols[k-1].dateObj) desc++;
+      else if(shipCols[k].dateObj > shipCols[k-1].dateObj) asc++;
+    }
+    const dir = desc >= asc ? -1 : 1; // -1：左邊較新（新到舊）
+    const TOL = 7*86400000;
+    shipCols.forEach((sc, k) => {
+      const l = k > 0 ? shipCols[k-1].dateObj.getTime() : null;
+      const r = k < shipCols.length-1 ? shipCols[k+1].dateObj.getTime() : null;
+      const t = sc.dateObj.getTime();
+      const okL = l === null || (dir < 0 ? t <= l + TOL : t >= l - TOL);
+      const okR = r === null || (dir < 0 ? t >= r - TOL : t <= r + TOL);
+      sc.consistent = okL && okR;
+    });
   }
 
   const warnings = [];
@@ -1260,6 +1531,7 @@ function parseLedger(rows){
     const dateObj = toDateObj(rawDate);
     const monthKey = dateObj ? `${dateObj.getFullYear()}-${String(dateObj.getMonth()+1).padStart(2,'0')}` : null;
     const date = dateObj ? fmtDateShort(dateObj) : String(rawDate||'').trim();
+    const rowKey = `${code}|${name}|${dateObj ? fmtISO(dateObj) : ''}|${qty}|${price}`; // 同一列訂單的識別碼（日期修正用）
 
     // 出貨欄位的解析獨立於「這一列訂數量／還欠是否為0」，避免訂數量填0但實際有出貨紀錄的列被整列漏掉
     let lastShipDateObj = null; // 這一列訂單最後一次出貨的日期，用來算「停滯天數」
@@ -1275,7 +1547,9 @@ function parseLedger(rows){
         amount: price * shipQty,
         date: sc.dateStr,
         dateObj: sc.dateObj,
-        monthKey: sc.monthKey
+        monthKey: sc.monthKey,
+        orderDateObj: dateObj, headerText: sc.headerText, headerConsistent: sc.consistent !== false,
+        colLetter: sc.colLetter, rowNo: i+1, rowKey
       });
     }
 
@@ -1283,7 +1557,7 @@ function parseLedger(rows){
     // （上面的出貨欄位已經解析完成，不受影響）
     if(qty === 0 && owed === 0) continue;
 
-    orders.push({ code, name, price, qty, owed, date, monthKey, dateObj, lastShipDateObj });
+    orders.push({ code, name, price, qty, owed, date, monthKey, dateObj, lastShipDateObj, rowKey, rowNo: i+1 });
   }
   return { orders, shipments, warnings };
 }
@@ -1315,6 +1589,22 @@ function toDateObj(raw){
     return mk(yr, +m[2], +m[1]);
   }
   return null;
+}
+
+function fmtISO(d){
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function parseISO(str){
+  const m = String(str||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if(!m) return null;
+  const d = new Date(+m[1], +m[2]-1, +m[3]);
+  return isNaN(d) ? null : d;
+}
+function monthKeyOf(d){ return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; }
+function colLetter(i){
+  let n = i + 1, out = '';
+  while(n > 0){ const m = (n-1) % 26; out = String.fromCharCode(65+m) + out; n = Math.floor((n-1)/26); }
+  return out;
 }
 
 function monthLabel(key){
@@ -1372,7 +1662,9 @@ function fmtDateShort(d){
 }
 
 function render(shipments, orders, isAggregate){
-  lastData = { shipments, orders, isAggregate };
+  lastData = { shipments, orders, isAggregate }; // 保留原始資料；修正只在下面這份副本上套用
+  { const fx = applyDateFixes(shipments, orders); shipments = fx.shipments; orders = fx.orders; }
+  renderDateReview(shipments);
   const pending = orders.filter(i => i.owed > 0);
   const pendingQty = pending.reduce((s,i)=>s+i.owed,0);
 
@@ -1944,250 +2236,4 @@ function render(shipments, orders, isAggregate){
               <div class="watch-row">
                 <div>
                   <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 全期月均 ${fmtInt(p.fullAvg)}</div>
-                </div>
-                <div class="w-tag" style="color:var(--jade);">▲ 較平常增加 ${Math.abs(p.t30.pct).toFixed(0)}%</div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    }
-    if(declineItems.length > 0){
-      watchHtml += `
-        <div class="watchlist-block">
-          <div class="watchlist-title">⚠ 出貨量下降（${declineItems.length}）</div>
-          ${declineItems.map(p => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 全期月均 ${fmtInt(p.fullAvg)}</div>
-                </div>
-                <div class="w-tag">▼ 較平常下降 ${Math.abs(p.t30.pct).toFixed(0)}%</div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    }
-    if(noShipmentItems.length > 0){
-      watchHtml += `
-        <div class="watchlist-block">
-          <div class="watchlist-title">🚫 近30天無出貨（${noShipmentItems.length}）</div>
-          ${noShipmentItems.map(p => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 全期月均 ${fmtInt(p.fullAvg)}</div>
-                </div>
-                <div class="w-tag">已 ${p.daysSinceLastShip} 天沒出貨</div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    }
-    if(noOrderItems.length > 0){
-      watchHtml += `
-        <div class="watchlist-block">
-          <div class="watchlist-title">📭 下單間隔異常拉長（${noOrderItems.length}）</div>
-          ${noOrderItems.map(p => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 平常約每 ${fmtInt(p.avgOrderIntervalDays)} 天下單一次</div>
-                </div>
-                <div class="w-tag">已 ${p.daysSinceLastOrder} 天沒下單</div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    }
-    if(dormantItems.length > 0){
-      currentDormantItems = dormantItems;
-      watchHtml += `
-        <div class="watchlist-block" style="border-color:var(--ink-dim); border-left-color:var(--ink-dim);">
-          <div class="watchlist-title" style="color:var(--ink-dim);">🗄 超過一年無下單無出貨，待人工確認是否下架（${dormantItems.length}）</div>
-          ${dormantItems.map((p, idx) => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 單價 ${p.latestPrice ? fmtPrice(p.latestPrice) + ' đ' : '—'} · 全期月均 ${fmtInt(p.fullAvg)}</div>
-                </div>
-                <div style="display:flex; align-items:center; gap:10px;">
-                  <div class="w-tag" style="color:var(--ink-dim);">已 ${p.daysSinceLastOrder} 天沒下單 · ${p.daysSinceLastShip} 天沒出貨</div>
-                  <button class="delist-btn" onclick="confirmDelistItem(${idx})">確認下架</button>
-                </div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    } else {
-      currentDormantItems = [];
-    }
-    // 篩掉使用者已經按過「確認」的合併紀錄，不再重複提醒
-    const mergeAckSet = loadMergeAckSet();
-    const visibleMergeLog = mergeLog.filter(({from, into}) => {
-      const pairKey = `${from.code || from.name}=>${into.code || into.name}`;
-      const labels = new Set([...(from.customerLabels || []), ...(into.customerLabels || [])]);
-      const labelList = labels.size > 0 ? Array.from(labels) : ['__unknown__'];
-      return !labelList.every(label => mergeAckSet.has(`${label}::${pairKey}`));
-    });
-    if(visibleMergeLog.length > 0){
-      currentMergeLog = visibleMergeLog;
-      watchHtml += `
-        <div class="watchlist-block">
-          <div class="watchlist-title">🔧 已自動合併的代碼（品名／代碼／單價，2項以上相符）（${visibleMergeLog.length}組）</div>
-          ${visibleMergeLog.map(({from, into}, idx) => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(from.code || from.name)}（${fmtInt(from.totalQty)}） <span style="color:var(--ink-dim);">已併入</span> ${escapeHtml(into.code || into.name)}（${fmtInt(into.totalQty)}）</div>
-                  <div class="w-code">${escapeHtml(into.name || into.code)}</div>
-                </div>
-                <div style="display:flex; align-items:center; gap:10px;">
-                  <div class="w-tag">已合併</div>
-                  <button class="delist-btn" onclick="confirmMergeAck(${idx})">確認，不再提醒</button>
-                </div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    } else {
-      currentMergeLog = [];
-    }
-    // 篩掉使用者已經按過「確認」的單價異常，不再重複提醒（但下次單價再變動，會是新的組合，照樣會提醒）
-    const priceAckSet = loadPriceAckSet();
-    const visiblePriceAnomalyItems = priceAnomalyItems.filter(p => {
-      const pairKey = priceAckKey(p);
-      const labels = p.customerLabels && p.customerLabels.size > 0 ? Array.from(p.customerLabels) : ['__unknown__'];
-      return !labels.every(label => priceAckSet.has(`${label}::${pairKey}`));
-    });
-    if(visiblePriceAnomalyItems.length > 0){
-      currentPriceAnomalyItems = visiblePriceAnomalyItems;
-      watchHtml += `
-        <div class="watchlist-block" style="border-color:var(--brass); border-left-color:var(--brass);">
-          <div class="watchlist-title" style="color:var(--brass);">💰 單價異常變動（${visiblePriceAnomalyItems.length}）</div>
-          ${visiblePriceAnomalyItems.map((p, idx) => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · ${fmtPrice(p.prevPrice)} đ → ${fmtPrice(p.latestPrice)} đ（${fmtDateShort(p.priceChangeDate)}）</div>
-                </div>
-                <div style="display:flex; align-items:center; gap:10px;">
-                  <div class="w-tag" style="color:var(--brass);">${p.priceChangePct > 0 ? '▲' : '▼'} ${Math.abs(p.priceChangePct).toFixed(0)}%</div>
-                  <button class="delist-btn" onclick="confirmPriceAck(${idx})">確認，不再提醒</button>
-                </div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    } else {
-      currentPriceAnomalyItems = [];
-    }
-    if(priceMissingItems.length > 0){
-      watchHtml += `
-        <div class="watchlist-block" style="border-color:var(--seal); border-left-color:var(--seal);">
-          <div class="watchlist-title" style="color:var(--seal);">🩺 資料健檢：有訂數量但沒單價（${priceMissingItems.length}）</div>
-          ${priceMissingItems.map(p => `
-              <div class="watch-row">
-                <div>
-                  <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · 共 ${p.priceMissingCount} 筆訂單、數量合計 ${fmtInt(p.priceMissingQty)}</div>
-                </div>
-                <div class="w-tag" style="color:var(--seal);">缺單價</div>
-              </div>
-            `).join('')}
-        </div>
-      `;
-    }
-    watchlistEl.innerHTML = watchHtml;
-
-    document.getElementById('stockListCount').textContent = activeProducts.length + ' 項';
-    const grouped = {};
-    activeProducts.forEach(p => {
-      const cat = categorize(p.name);
-      if(!grouped[cat]) grouped[cat] = [];
-      grouped[cat].push(p);
-    });
-
-    const renderRow = (p) => `
-        <div class="stock-row" data-search="${escapeHtml(String(p.name||'').toLowerCase() + ' ' + String(p.code||'').toLowerCase())}">
-          <div>
-            <div class="s-name">${escapeHtml(p.name || p.code)}</div>
-            <div class="s-code">${escapeHtml(p.code)}</div>
-          </div>
-          <div class="s-num"><span class="s-num-label">單價</span>${p.latestPrice ? fmtPrice(p.latestPrice) + ' đ' : '—'}</div>
-          <div class="s-num qty-calendar"><span class="s-num-label">上月</span>${fmtInt(p.lastMonthQty)}<span class="s-trend-mini ${p.tLastMonth.dir}">${p.tLastMonth.arrow}</span></div>
-          <div class="s-num qty-calendar"><span class="s-num-label">本月</span>${fmtInt(p.monthQty)}<span class="s-trend-mini ${p.tMonth.dir}">${p.tMonth.arrow}</span></div>
-          <div class="s-num qty-calendar"><span class="s-num-label">本季</span>${fmtInt(p.quarterQty)}<span class="s-trend-mini ${p.tQuarter.dir}">${p.tQuarter.arrow}</span></div>
-          <div class="s-num qty-calendar"><span class="s-num-label">本年</span>${fmtInt(p.yearQty)}<span class="s-trend-mini ${p.tYear.dir}">${p.tYear.arrow}</span></div>
-          <div class="s-num qty-rolling"><span class="s-num-label">全期月均</span>${fmtInt(p.fullAvg)}</div>
-          <div class="s-num qty-rolling"><span class="s-num-label">近7天</span>${fmtInt(p.recent7Qty)}<span class="s-trend-mini ${p.t7.dir}">${p.t7.arrow}</span></div>
-          <div class="s-num qty-rolling"><span class="s-num-label">近30天</span>${fmtInt(p.recent30Qty)}<span class="s-trend-mini ${p.t30.dir}">${p.t30.arrow}</span></div>
-        </div>
-      `;
-
-    let html = '';
-    CATEGORY_ORDER.forEach(cat => {
-      const list = grouped[cat];
-      if(!list || list.length === 0) return;
-      let groupHtml = `<div class="category-header">${cat}（${list.length}項）</div>`;
-      if(DYE_CATEGORIES.includes(cat)){
-        // 染料類：先依顏色排序（黃橘紅藍丈青紫黑），同色再依近7天用量排
-        list.sort((a,b) => {
-          const ca = colorSortIndex(a.name), cb = colorSortIndex(b.name);
-          if(ca !== cb) return ca - cb;
-          return b.recent7Qty - a.recent7Qty;
-        });
-      } else {
-        list.sort((a,b) => b.recent7Qty - a.recent7Qty);
-      }
-      groupHtml += list.map(renderRow).join('');
-      html += `<div class="cat-group">${groupHtml}</div>`;
-    });
-    stockListEl.innerHTML = html;
-    filterStockList(document.getElementById('stockSearchInput') ? document.getElementById('stockSearchInput').value : '');
-  }
-
-  const pendingListEl = document.getElementById('pendingList');
-  document.getElementById('pendingListCount').textContent = pending.length + ' 筆';
-  if(pending.length === 0){
-    pendingListEl.innerHTML = '<div class="empty">目前沒有待出貨品項</div>';
-  } else {
-    pendingListEl.innerHTML = pending
-      // 停滯天數＝距離「最後一次出貨」幾天；還沒出過任何貨的才從訂單日期算起
-      // （部分出貨的單如果一律從訂單日期算，昨天剛出過貨也會顯示停滯好幾週，會誤導）
-      .map(i => {
-        const base = i.lastShipDateObj || i.dateObj;
-        return { i, stalledDays: base ? Math.max(0, Math.floor((today - base) / 86400000)) : null };
-      })
-      // 越久沒出貨的排越下面；沒有日期可判斷的（stalledDays 為 null）視為最新，排最上面
-      .sort((a,b) => (a.stalledDays ?? -1) - (b.stalledDays ?? -1))
-      .map(({i, stalledDays}) => `
-        <div class="ledger-row">
-          <div>
-            <div class="r-name">${escapeHtml(i.name || i.code)}</div>
-            <div class="r-code">${escapeHtml(i.code)}</div>
-          </div>
-          <div class="r-qty">還欠 ${fmtInt(i.owed)}</div>
-          <div class="chop">${stalledDays !== null ? `停滯 ${stalledDays} 天` : '待出貨'}</div>
-          <div class="r-date">${escapeHtml(i.date)}</div>
-        </div>
-      `).join('');
-  }
-
-}
-
-let trendExpanded = false;
-function toggleTrendHistory(){
-  trendExpanded = !trendExpanded;
-  document.querySelectorAll('#trendList .trend-extra').forEach(el => {
-    el.style.display = trendExpanded ? '' : 'none';
-  });
-  const btn = document.getElementById('trendToggleBtn');
-  if(btn) btn.textContent = trendExpanded ? '收合 ▴' : '顯示更早的月份 ▾';
-}
-
-function escapeHtml(s){
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-</script>
-</body>
-</html>
+   
