@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@500;700;900&family=Noto+Sans+TC:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <script src="https://accounts.google.com/gsi/client" async defer></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
 <style>
   :root{
     --ink:#e9e3d5;
@@ -1153,7 +1153,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v4-20261128';
+const BUILD_TAG = 'v5-20261208';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -1191,7 +1191,8 @@ function initTokenClientOnce(){
   return true;
 }
 
-window.onload = () => {
+// 不用 window.onload：它要等字型、外部腳本、圖片全部載入完才會觸發，任何一個資源卡住，登入按鈕就永遠沒反應
+function initApp(){
   try{ populateCustomerSelect(); }catch(e){ console.error(e); showFatal(`初始化客戶選單失敗：${e.message}（${BUILD_TAG}）`); }
   initTokenClientOnce();
 
@@ -1207,7 +1208,12 @@ window.onload = () => {
   document.getElementById('reloadBtn').addEventListener('click', () => {
     loadData();
   });
-};
+
+  const g = document.getElementById('gateStatus');
+  if(g && !g.textContent.trim()) g.textContent = `版本 ${BUILD_TAG}`;
+}
+if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initApp);
+else initApp();
 
 /* 讀取流程的版本號：連續切換客戶時，只有最後一次的結果會被畫出來 */
 let loadSeq = 0;
@@ -1276,6 +1282,7 @@ function mergeArchive(main, arch){
 }
 
 function parseWorkbookFor(c, buf){
+  if(typeof XLSX === 'undefined') throw new Error('Excel 解析元件（SheetJS）尚未載入，請稍候或重新整理頁面');
   const workbook = XLSX.read(buf, {type:'array', cellDates:true});
   const warnings = [];
   let sheetName = workbook.SheetNames.find(n => n.trim() === SHEET_NAME_HINT)
@@ -2226,13 +2233,4 @@ function render(shipments, orders, isAggregate){
     const noOrderItems = activeProducts
       .filter(p => p.orderMonths.size >= 3 && p.avgOrderIntervalDays && p.owed === 0 &&
         p.daysSinceLastOrder > p.avgOrderIntervalDays * ORDER_GAP_MULTIPLIER)
-      .sort((a,b) => (b.daysSinceLastOrder/b.avgOrderIntervalDays) - (a.daysSinceLastOrder/a.avgOrderIntervalDays));
-
-    // ---- 用量異常增加：近30天明顯高於平常步調，可能要提前備貨或留意大單 ----
-    const surgeItems = activeProducts
-      .filter(p => p.activeSpanMonths >= 3 && p.regularity >= REGULARITY_THRESHOLD && p.t30.dir === 'up')
-      .sort((a,b) => b.t30.pct - a.t30.pct);
-
-    // ---- 資料健檢：單價異常變動（不限活躍/休眠，只要有價格紀錄就檢查）----
-    // 拿「最新一次的單價」跟「上一次不同的單價」比，變動超過門檻就列出來，可能是打錯字，也可能是真的調價，都值得看一眼
-   
+      .sort((a,b) => (b.daysSinceLastOrder/b.avgOrderIntervalDays) - (a.daysSinceLastOrder
