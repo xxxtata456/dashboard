@@ -40,7 +40,11 @@ const CUSTOMERS = [
   { label: '綠平福 BÌNH PHƯỚC XANH', brandCn: '綠平福 BÌNH PHƯỚC XANH', brandVn: 'ĐƠN HÀNG BÌNH PHƯỚC XANH · 訂單儀表板', query: 'BÌNH PHƯỚC XANH', inactive: true },
   { label: '展越 CHAIN YARN', brandCn: '展越 CHAIN YARN', brandVn: 'ĐƠN HÀNG CHAIN YARN · 訂單儀表板', query: 'CHAIN YARN' },
   { label: '百和 PAI HO', brandCn: '百和 PAI HO', brandVn: 'ĐƠN HÀNG PAI HO · 訂單儀表板', query: '百和' },
-  { label: '百宏 PAI HONG', brandCn: '百宏 PAI HONG', brandVn: 'ĐƠN HÀNG PAI HONG · 訂單儀表板', query: '百宏）' },
+  { label: '百宏 PAI HONG', brandCn: '百宏 PAI HONG', brandVn: 'ĐƠN HÀNG PAI HONG · 訂單儀表板', query: '百宏）',
+    // 「HT-RC bs/THIOUREA DIOXIDE」跟「THIOUREA DIOXIDE」是同一個產品，只是品名寫法不同（多了簡稱前綴），
+    // 品名含有這個關鍵字就視為同一產品（只在百宏這個客戶內生效，不影響其他客戶）
+    nameMergeRules: ['THIOUREA DIOXIDE']
+  },
   { label: '百宏成衣 PAI HONG-3B', brandCn: '百宏成衣 PAI HONG-3B', brandVn: 'ĐƠN HÀNG PAI HONG-3B · 訂單儀表板', query: '百宏成衣' },
   { label: '鼎峰 PARAMOUNT', brandCn: '鼎峰 PARAMOUNT', brandVn: 'ĐƠN HÀNG PARAMOUNT · 訂單儀表板', query: 'PARAMOUNT' },
   { label: '日鼎 RADIAN', brandCn: '日鼎 RADIAN', brandVn: 'ĐƠN HÀNG RADIAN · 訂單儀表板', query: 'RADIAN' },
@@ -90,7 +94,7 @@ const CUSTOMERS = [
   { label: '佶聯 CÁT LIÊN', brandCn: '佶聯 CÁT LIÊN', brandVn: 'ĐƠN HÀNG-CÁT LIÊN · 訂單儀表板', query: 'CÁT LIÊN' },
 ];
 
-let currentCustomer = CUSTOMERS[1]; // 預設開啟第一家客戶（非彙整總覽），避免一開啟就抓全部客戶拖慢速度
+let currentCustomer = null; // 登入後不自動讀資料：等使用者從選單選了客戶才開始讀取，縮短開啟時間
 let tokenClient;
 let accessToken = null;
 
@@ -207,8 +211,15 @@ function savePriceAckSet(set){
 // 目前畫面上「單價異常變動」清單的暫存（供按鈕點擊時查找對應項目用）
 let currentPriceAnomalyItems = [];
 
+/* 單價異常的判斷規則：只抓「單筆離群」或「來回跳動」，單純調價（A價變B價，之後維持B價）不提醒。
+   按訂單日期排序後，若某一筆的單價「跟前一筆、後一筆都不同，而且比兩邊都高或都低」，
+   偏離最近的那一邊超過這個百分比，就視為異常（例如 100、100、10、100：那個 10 就是異常）。
+   最新一筆訂單因為還沒有「後一筆」可以比對，要等下一筆訂單進來才會判斷。 */
+const PRICE_SPIKE_THRESHOLD = 15; // %
+
 function priceAckKey(p){
-  return `${p.code || p.name}::${p.prevPrice}=>${p.latestPrice}`;
+  const s = p.priceSpike;
+  return `${p.code || p.name}::spike::${s.prev}|${s.price}|${s.next}|${s.time}`;
 }
 
 function confirmPriceAck(idx){
@@ -603,6 +614,8 @@ function sinkInactive(orderedIdx, aggregateIdx){
   return [...head, ...activeIdx, ...inactiveIdx];
 }
 
+const PLACEHOLDER_OPTION = '<option value="">— 請選擇客戶 —</option>';
+
 function populateCustomerSelect(){
   const sel = document.getElementById('customerSelect');
   const aggregateIdx = CUSTOMERS.findIndex(c => c.isAggregate);
@@ -619,8 +632,8 @@ function populateCustomerSelect(){
     orderedIdx = CUSTOMERS.map((c,i) => i);
   }
   orderedIdx = sinkInactive(orderedIdx, aggregateIdx);
-  sel.innerHTML = orderedIdx.map(i => `<option value="${i}">${escapeHtml(optionLabel(CUSTOMERS[i]))}</option>`).join('');
-  sel.value = String(Math.max(CUSTOMERS.indexOf(currentCustomer), 0));
+  sel.innerHTML = PLACEHOLDER_OPTION + orderedIdx.map(i => `<option value="${i}">${escapeHtml(optionLabel(CUSTOMERS[i]))}</option>`).join('');
+  sel.value = currentCustomer ? String(CUSTOMERS.indexOf(currentCustomer)) : '';
 }
 
 /* 依「各客戶業績排行」的順序，重新排列選單的顯示順序（value 仍對應 CUSTOMERS 原始索引，不影響其他邏輯），並永久保存 */
@@ -634,13 +647,44 @@ function reorderCustomerSelect(sortedLabels){
   const missingIdx = CUSTOMERS.map((c,i) => i).filter(i => i !== aggregateIdx && !matchedIdx.includes(i));
   let orderedIdx = [aggregateIdx, ...matchedIdx, ...missingIdx];
   orderedIdx = sinkInactive(orderedIdx, aggregateIdx);
-  sel.innerHTML = orderedIdx.map(i => `<option value="${i}">${escapeHtml(optionLabel(CUSTOMERS[i]))}</option>`).join('');
+  sel.innerHTML = PLACEHOLDER_OPTION + orderedIdx.map(i => `<option value="${i}">${escapeHtml(optionLabel(CUSTOMERS[i]))}</option>`).join('');
   sel.value = currentValue;
   // 保存這次排序，下次開網頁直接套用，不用重新跑總覽
   saveCustomerOrder(orderedIdx.filter(i => i !== aggregateIdx).map(i => CUSTOMERS[i].label));
 }
 
+// 尚未選擇客戶時的畫面：不讀取任何資料，只提示先選客戶
+function showEmptyState(){
+  const $ = (id) => document.getElementById(id);
+  $('brandCn').textContent = '訂單儀表板';
+  $('brandVn').textContent = '請從下方選單選擇客戶，選擇後才會開始讀取資料';
+  $('dataRange').textContent = '';
+  $('errBox').style.display = 'none';
+  $('monthRevenue').textContent = '—';
+  $('momSub').textContent = '—';
+  $('pendingCount').textContent = '—';
+  $('pendingQtySub').textContent = '—';
+  const hint = '<div class="empty">請先從上方選單選擇客戶</div>';
+  $('pendingList').innerHTML = hint;
+  $('trendList').innerHTML = hint;
+  $('stockList').innerHTML = hint;
+  ['pendingListCount','trendMonthCount','stockListCount'].forEach(id => { $(id).textContent = ''; });
+  ['calendarGrid','rollingGrid','watchlistBlock','dateReviewBlock'].forEach(id => { $(id).innerHTML = ''; });
+  $('customerBreakdown').style.display = 'none';
+  $('customerBreakdown').innerHTML = '';
+  $('trendToggleBtn').style.display = 'none';
+  $('syncStatus').textContent = '尚未讀取資料';
+  lastData = null;
+}
+
 function switchCustomer(indexStr){
+  if(indexStr === ''){ // 切回「請選擇客戶」：取消進行中的讀取，回到空白狀態
+    currentCustomer = null;
+    loadSeq++;
+    setLoading(false);
+    showEmptyState();
+    return;
+  }
   currentCustomer = CUSTOMERS[parseInt(indexStr,10)];
   document.getElementById('brandCn').textContent = currentCustomer.brandCn;
   document.getElementById('brandVn').textContent = currentCustomer.brandVn;
@@ -665,7 +709,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v5-20261208';
+const BUILD_TAG = 'v8-20261210';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -693,7 +737,7 @@ function initTokenClientOnce(){
       if(tokenResolve){ tokenResolve(); return; } // 續期，不重跑登入流程
       document.getElementById('gate').style.display = 'none';
       document.getElementById('dash').style.display = 'block';
-      loadData();
+      showEmptyState(); // 登入後先不讀資料，等使用者選客戶
     },
     error_callback: () => {
       if(tokenReject){ tokenReject(new Error('登入視窗被關閉或被瀏覽器擋住，無法自動續期，請再按一次「重新整理資料」')); return; }
@@ -834,6 +878,11 @@ async function ensureToken(){
 }
 
 async function loadData(){
+  if(!currentCustomer){
+    showEmptyState();
+    showError('請先從上方選單選擇客戶，再按「重新整理資料」。');
+    return;
+  }
   const seq = ++loadSeq;
   document.getElementById('errBox').style.display = 'none';
   setLoading(true);
@@ -984,6 +1033,19 @@ function applyCodeAliases(records, aliases){
    （例如「特殊扣除」＝差額結清或取消訂單，還欠公式 = 訂數量 − SUM(出貨欄…特殊扣除)），不是實際出貨，所以不計入業績，也不跳提醒 */
 const IGNORED_SHIP_HEADERS = ['特殊扣除'];
 
+const MONTH_NAMES = { jan:1, january:1, feb:2, february:2, mar:3, march:3, apr:4, april:4, may:5, jun:6, june:6, jul:7, july:7, aug:8, august:8, sep:9, sept:9, september:9, oct:10, october:10, nov:11, november:11, dec:12, december:12 };
+// 解析沒有年份的「日-月」表頭：16-Dec、16 Dec、Dec-16、16/12 → { day, month }，認不出來回傳 null
+function parseDayMonth(text){
+  const t = String(text).trim();
+  let m = t.match(/^(\d{1,2})[\s\-\/.]*([A-Za-z]{3,9})\.?$/);
+  if(m && MONTH_NAMES[m[2].toLowerCase()]) return { day: +m[1], month: MONTH_NAMES[m[2].toLowerCase()] };
+  m = t.match(/^([A-Za-z]{3,9})\.?[\s\-\/.]*(\d{1,2})$/);
+  if(m && MONTH_NAMES[m[1].toLowerCase()]) return { day: +m[2], month: MONTH_NAMES[m[1].toLowerCase()] };
+  m = t.match(/^(\d{1,2})[\/\-.](\d{1,2})$/);
+  if(m){ const d = +m[1], mo = +m[2]; if(mo >= 1 && mo <= 12 && d >= 1 && d <= 31) return { day: d, month: mo }; }
+  return null;
+}
+
 function parseLedger(rows){
   let headerRowIdx = -1;
   let headerRow = null;
@@ -1018,14 +1080,54 @@ function parseLedger(rows){
   // 出貨欄位：分隔線之後、表頭能解析成日期的欄位，每一欄代表一個出貨日
   const shipCols = [];
   const unparsedHeaders = [];
+  let inferFallbackCount = 0, inferFallbackSample = '';
   if(colDivider >= 0){
+    // 先把分隔線後每一欄的表頭解析一遍：有完整日期的直接用；只有「日-月」沒有年份的（例如 16-Dec、16/12），
+    // 依前一欄（沒有的話依後一欄）的日期，挑最接近的年份補上，因為出貨欄是照日期順序排列的
+    const entries = [];
     for(let c = colDivider+1; c < headerRow.length; c++){
+      const text = String(headerRow[c]).trim();
+      if(text === '') continue;
       const d = toDateObj(headerRaw[c]);
-      if(!d && String(headerRow[c]).trim() !== '' && !IGNORED_SHIP_HEADERS.some(k => String(headerRow[c]).includes(k))) unparsedHeaders.push(String(headerRow[c]).trim());
-      if(d){
-        shipCols.push({ idx:c, dateObj:d, monthKey:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`, dateStr: fmtDateShort(d), headerText: (headerRaw[c] instanceof Date) ? fmtDateShort(d) : String(headerRow[c]).trim(), colLetter: colLetter(c) });
-      }
+      entries.push({ c, text, d, dm: d ? null : parseDayMonth(text), inferred: false });
     }
+    const nearestYear = (dm, ref) => {
+      let best = null;
+      for(const y of [ref.getFullYear()-1, ref.getFullYear(), ref.getFullYear()+1]){
+        const cand = new Date(y, dm.month-1, dm.day);
+        if(cand.getMonth() !== dm.month-1) continue; // 例如 2/30 不是有效日期
+        if(!best || Math.abs(cand - ref) < Math.abs(best - ref)) best = cand;
+      }
+      return best;
+    };
+    let ref = null;
+    entries.forEach(e => {                       // 順向：參照前一欄
+      if(e.d){ ref = e.d; }
+      else if(e.dm && ref){ const d = nearestYear(e.dm, ref); if(d){ e.d = d; e.inferred = true; ref = d; } }
+    });
+    ref = null;
+    for(let i = entries.length-1; i >= 0; i--){  // 逆向：開頭幾欄前面沒有可參照的日期，改參照後一欄
+      const e = entries[i];
+      if(e.d){ ref = e.d; }
+      else if(e.dm && ref){ const d = nearestYear(e.dm, ref); if(d){ e.d = d; e.inferred = true; ref = d; } }
+    }
+    const nowRef = new Date();
+    entries.forEach(e => {                       // 前後都沒有日期可參照：取「今天以前最近一次」的該日期
+      if(!e.d && e.dm){
+        let d = new Date(nowRef.getFullYear(), e.dm.month-1, e.dm.day);
+        if(d > nowRef) d = new Date(nowRef.getFullYear()-1, e.dm.month-1, e.dm.day);
+        if(d.getMonth() === e.dm.month-1){ e.d = d; e.inferred = true; inferFallbackCount++; if(!inferFallbackSample) inferFallbackSample = e.text; }
+      }
+    });
+    entries.forEach(e => {
+      if(e.d){
+        shipCols.push({ idx:e.c, dateObj:e.d, monthKey:`${e.d.getFullYear()}-${String(e.d.getMonth()+1).padStart(2,'0')}`, dateStr: fmtDateShort(e.d),
+          headerText: e.inferred ? `${e.text}（${e.d.getFullYear()}年）` : ((headerRaw[e.c] instanceof Date) ? fmtDateShort(e.d) : e.text),
+          colLetter: colLetter(e.c) });
+      } else if(!IGNORED_SHIP_HEADERS.some(k => e.text.includes(k))){
+        unparsedHeaders.push(e.text);
+      }
+    });
   }
 
   // 每個出貨欄的表頭日期，跟前後欄的日期順序是否吻合（用來判斷「出貨早於訂單很多」是表頭打錯，還是訂單日期打錯）
@@ -1050,6 +1152,7 @@ function parseLedger(rows){
   const warnings = [];
   if(colDivider < 0) warnings.push('找不到「////////」分隔線，出貨紀錄全部沒有讀到（業績會是 0）');
   else if(shipCols.length === 0) warnings.push('分隔線後面沒有可辨識的出貨日期欄位，出貨紀錄全部沒有讀到');
+  if(inferFallbackCount > 0) warnings.push(`有 ${inferFallbackCount} 欄表頭沒有年份（例如 ${inferFallbackSample}），前後欄也沒有可參照的日期，暫以「今天以前最近一次」推定年份，請確認`);
   if(unparsedHeaders.length > 0) warnings.push(`分隔線後有 ${unparsedHeaders.length} 欄表頭無法辨識為日期（${unparsedHeaders.slice(0,3).join('、')}${unparsedHeaders.length>3?'…':''}），那幾欄的出貨沒有計入`);
 
   const orders = [];
@@ -1665,26 +1768,21 @@ function render(shipments, orders, isAggregate){
       p.tQuarter = trendOf(p.quarterQty, p.lyQuarterQty);
       p.tYear = trendOf(p.yearQty, p.lyYearQty);
       p.tLastMonth = trendOf(p.lastMonthQty, p.lyLastMonthQty);
-      // 單價異常：把這個產品所有出貨紀錄的單價按時間排序、去掉連續重複值，
-      // 拿「最新一次的單價」跟「上一次不同的單價」比較，變動幅度超過門檻就視為異常（可能是打錯、也可能是真的調價，都值得人工確認一次）
-      const sortedPrices = p.priceHistory.slice().sort((a,b) => a.time - b.time);
-      const distinctPrices = [];
-      sortedPrices.forEach(entry => {
-        if(distinctPrices.length === 0 || distinctPrices[distinctPrices.length-1].price !== entry.price){
-          distinctPrices.push(entry);
-        }
-      });
-      if(distinctPrices.length >= 2){
-        const latest = distinctPrices[distinctPrices.length-1];
-        const prev = distinctPrices[distinctPrices.length-2];
-        p.priceChangePct = (latest.price - prev.price) / prev.price * 100;
-        p.prevPrice = prev.price;
-        p.priceChangeDate = new Date(latest.time);
-      } else {
-        p.priceChangePct = null;
-        p.prevPrice = null;
-        p.priceChangeDate = null;
+      // 單價異常：把這個產品所有訂單的單價按訂單日期排序，找出「跟前一筆、後一筆都不同、且比兩邊都高或都低」的離群單價
+      // （A→B 之後維持 B 的一般調價不算；A、B、A 這種來回跳動，中間跳開的那幾筆會被抓出來）
+      const priceSeq = p.priceHistory.slice().sort((a,b) => a.time - b.time);
+      p.priceSpikes = [];
+      for(let k=1; k<priceSeq.length-1; k++){
+        const prev = priceSeq[k-1].price, cur = priceSeq[k].price, next = priceSeq[k+1].price;
+        if(cur === prev || cur === next) continue;
+        const lo = Math.min(prev, next), hi = Math.max(prev, next);
+        let dev, dir;
+        if(cur < lo){ dev = (lo - cur) / lo * 100; dir = 'down'; }
+        else if(cur > hi){ dev = (cur - hi) / hi * 100; dir = 'up'; }
+        else continue; // 夾在前後兩筆之間，是一般的漲跌趨勢
+        if(dev >= PRICE_SPIKE_THRESHOLD) p.priceSpikes.push({ time: priceSeq[k].time, price: cur, prev, next, dev, dir });
       }
+      p.priceSpike = p.priceSpikes.length > 0 ? p.priceSpikes[p.priceSpikes.length-1] : null; // 取最近一次
       // 出貨面規律性：活躍期間（首次~最後一次出貨）內，有出貨的月份佔比多高
       const spanMonths = (p.lastDate.getFullYear()*12 + p.lastDate.getMonth()) - (p.firstDate.getFullYear()*12 + p.firstDate.getMonth()) + 1;
       p.activeSpanMonths = spanMonths;
@@ -1752,12 +1850,11 @@ function render(shipments, orders, isAggregate){
       .filter(p => p.activeSpanMonths >= 3 && p.regularity >= REGULARITY_THRESHOLD && p.t30.dir === 'up')
       .sort((a,b) => b.t30.pct - a.t30.pct);
 
-    // ---- 資料健檢：單價異常變動（不限活躍/休眠，只要有價格紀錄就檢查）----
-    // 拿「最新一次的單價」跟「上一次不同的單價」比，變動超過門檻就列出來，可能是打錯字，也可能是真的調價，都值得看一眼
-    const PRICE_CHANGE_THRESHOLD = 15; // %
+    // ---- 資料健檢：單價異常（不限活躍/休眠，只要有價格紀錄就檢查）----
+    // 只列「單筆離群」或「來回跳動」的單價；一般調價（A變B之後維持）不列出，規則見 PRICE_SPIKE_THRESHOLD
     const priceAnomalyItems = products
-      .filter(p => p.priceChangePct !== null && Math.abs(p.priceChangePct) >= PRICE_CHANGE_THRESHOLD)
-      .sort((a,b) => Math.abs(b.priceChangePct) - Math.abs(a.priceChangePct));
+      .filter(p => p.priceSpike)
+      .sort((a,b) => b.priceSpike.time - a.priceSpike.time);
 
     // ---- 資料健檢：有訂數量但沒填單價的訂單列，會讓業績/金額類統計悄悄少算 ----
     const priceMissingItems = products
@@ -1881,7 +1978,7 @@ function render(shipments, orders, isAggregate){
     } else {
       currentMergeLog = [];
     }
-    // 篩掉使用者已經按過「確認」的單價異常，不再重複提醒（但下次單價再變動，會是新的組合，照樣會提醒）
+    // 篩掉使用者已經按過「確認」的單價異常，不再重複提醒（key 含前一筆／這筆／後一筆價格與訂單日期，之後出現新的離群單價會是新的組合，照樣會提醒）
     const priceAckSet = loadPriceAckSet();
     const visiblePriceAnomalyItems = priceAnomalyItems.filter(p => {
       const pairKey = priceAckKey(p);
@@ -1892,15 +1989,15 @@ function render(shipments, orders, isAggregate){
       currentPriceAnomalyItems = visiblePriceAnomalyItems;
       watchHtml += `
         <div class="watchlist-block" style="border-color:var(--brass); border-left-color:var(--brass);">
-          <div class="watchlist-title" style="color:var(--brass);">💰 單價異常變動（${visiblePriceAnomalyItems.length}）</div>
+          <div class="watchlist-title" style="color:var(--brass);">💰 單價異常（單筆離群／來回跳動）（${visiblePriceAnomalyItems.length}）</div>
           ${visiblePriceAnomalyItems.map((p, idx) => `
               <div class="watch-row">
                 <div>
                   <div class="w-name">${escapeHtml(p.name || p.code)}</div>
-                  <div class="w-code">${escapeHtml(p.code)} · ${fmtPrice(p.prevPrice)} đ → ${fmtPrice(p.latestPrice)} đ（${fmtDateShort(p.priceChangeDate)}）</div>
+                  <div class="w-code">${escapeHtml(p.code)} · ${fmtDateShort(new Date(p.priceSpike.time))} 這筆 ${fmtPrice(p.priceSpike.price)} đ（前一筆 ${fmtPrice(p.priceSpike.prev)}、後一筆 ${fmtPrice(p.priceSpike.next)}）${p.priceSpikes.length > 1 ? ` · 此產品共 ${p.priceSpikes.length} 筆異常` : ''}</div>
                 </div>
                 <div style="display:flex; align-items:center; gap:10px;">
-                  <div class="w-tag" style="color:var(--brass);">${p.priceChangePct > 0 ? '▲' : '▼'} ${Math.abs(p.priceChangePct).toFixed(0)}%</div>
+                  <div class="w-tag" style="color:var(--brass);">${p.priceSpike.dir === 'up' ? '▲' : '▼'} ${p.priceSpike.dev.toFixed(0)}%</div>
                   <button class="delist-btn" onclick="confirmPriceAck(${idx})">確認，不再提醒</button>
                 </div>
               </div>

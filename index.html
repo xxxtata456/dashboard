@@ -485,17 +485,20 @@
   </div>
 </div>
 
-<script src="app.js?v=5"></script>
 <script>
-/* 檢查 app.js 是否完整載入；沒載入或被截斷（複製貼上常見會在 10 萬字元被截掉）就直接在畫面上說明 */
-window.addEventListener('DOMContentLoaded', function(){
-  setTimeout(function(){
-    if(!window.__APP_LOADED){
-      var g = document.getElementById('gateStatus');
-      if(g) g.textContent = 'app.js 沒有載入或內容不完整（可能上傳時被截斷），請重新上傳 app.js。';
-    }
-  }, 1500);
-});
+/* 載入 app.js：網址帶時間戳記，每次都抓最新版（以後更新只要上傳 app.js，不用再改 index.html、也不用擔心快取）。
+   沒載入成功、或檔案被截斷（複製貼上常見會在 10 萬字元被截掉），直接在登入畫面說明原因 */
+(function(){
+  function say(msg){ var g = document.getElementById('gateStatus'); if(g) g.textContent = msg; }
+  var s = document.createElement('script');
+  s.src = 'app.js?t=' + Date.now();
+  s.async = false;
+  s.onload = function(){
+    if(!window.__APP_LOADED) say('app.js 內容不完整（可能上傳時被截斷），請重新上傳 app.js。');
+  };
+  s.onerror = function(){ say('app.js 載入失敗，請確認 app.js 已上傳到同一個資料夾，並檢查網路。'); };
+  document.body.appendChild(s);
+})();
 </script>
 
 </body>
