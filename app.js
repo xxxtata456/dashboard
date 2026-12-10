@@ -709,7 +709,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v8-20261210';
+const BUILD_TAG = 'v9-20261210';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -1037,6 +1037,11 @@ const MONTH_NAMES = { jan:1, january:1, feb:2, february:2, mar:3, march:3, apr:4
 // 解析沒有年份的「日-月」表頭：16-Dec、16 Dec、Dec-16、16/12 → { day, month }，認不出來回傳 null
 function parseDayMonth(text){
   const t = String(text).trim();
+  // 中文版 Excel 的「日-月」格式：3-3月（＝3 日 3 月）、2-3月、3-2月；以及「3月3日」
+  let cm = t.match(/^(\d{1,2})\s*[\-\/.]?\s*(\d{1,2})\s*月$/);
+  if(cm && +cm[2] >= 1 && +cm[2] <= 12 && +cm[1] >= 1 && +cm[1] <= 31) return { day: +cm[1], month: +cm[2] };
+  cm = t.match(/^(\d{1,2})\s*月\s*(\d{1,2})\s*日?$/);
+  if(cm && +cm[1] >= 1 && +cm[1] <= 12 && +cm[2] >= 1 && +cm[2] <= 31) return { day: +cm[2], month: +cm[1] };
   let m = t.match(/^(\d{1,2})[\s\-\/.]*([A-Za-z]{3,9})\.?$/);
   if(m && MONTH_NAMES[m[2].toLowerCase()]) return { day: +m[1], month: MONTH_NAMES[m[2].toLowerCase()] };
   m = t.match(/^([A-Za-z]{3,9})\.?[\s\-\/.]*(\d{1,2})$/);
