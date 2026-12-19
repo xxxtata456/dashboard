@@ -786,7 +786,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v11-20261217';
+const BUILD_TAG = 'v12-20261219';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -1129,6 +1129,28 @@ function parseDayMonth(text){
   return null;
 }
 
+// 日或月多打了一位數字（例如 16/112/2023、116/12/2023）：去掉其中一位數字，產生所有「合法」的候選日期，
+// 之後再依前後欄的日期挑出最合理的那個。格式固定為 日/月/年（跟 toDateObj 一致）
+function dateRepairCandidates(text){
+  const m = String(text).trim().match(/^(\d{1,3})[\/\-.](\d{1,3})[\/\-.](\d{2}|\d{4})$/);
+  if(!m) return [];
+  let year = +m[3]; if(year < 100) year += 2000;
+  const dayOk = (v) => v >= 1 && v <= 31, monOk = (v) => v >= 1 && v <= 12;
+  const fix = (str, ok) => {
+    if(str.length <= 2 && ok(+str)) return [+str];
+    if(str.length < 2) return [];
+    const out = new Set();
+    for(let i=0; i<str.length; i++){ const v = +(str.slice(0,i) + str.slice(i+1)); if(ok(v)) out.add(v); }
+    return Array.from(out);
+  };
+  const out = [];
+  fix(m[1], dayOk).forEach(d => fix(m[2], monOk).forEach(mo => {
+    const dt = new Date(year, mo-1, d);
+    if(dt.getMonth() === mo-1) out.push(dt);
+  }));
+  return out;
+}
+
 function parseLedger(rows){
   let headerRowIdx = -1;
   let headerRow = null;
@@ -1174,7 +1196,7 @@ function parseLedger(rows){
       if(text === '') continue;
       const d = toDateObj(headerRaw[c]);
       const dm = d ? null : parseDayMonth(text);
-      entries.push({ c, text, d, dm, inferred: false, yearTypo: !!(dm && dm.yearTypo) });
+      entries.push({ c, text, d, dm, inferred: false, yearTypo: !!(dm && dm.yearTypo), repair: (d || dm) ? [] : dateRepairCandidates(text) });
     }
     const nearestYear = (dm, ref) => {
       let best = null;
@@ -1202,6 +1224,25 @@ function parseLedger(rows){
         let d = new Date(nowRef.getFullYear(), e.dm.month-1, e.dm.day);
         if(d > nowRef) d = new Date(nowRef.getFullYear()-1, e.dm.month-1, e.dm.day);
         if(d.getMonth() === e.dm.month-1){ e.d = d; e.inferred = true; inferFallbackCount++; if(!inferFallbackSample) inferFallbackSample = e.text; }
+      }
+    });
+    // 日或月多打一位數字的表頭（例如 16/112/2023）：候選日期中，挑落在前後欄日期之間（誤差 7 天內）的那個；
+    // 只有一個候選合理才自動採用，兩個都合理或都不合理就維持警告，留給你判斷
+    entries.forEach((e, i) => {
+      if(e.d || !e.repair || e.repair.length === 0) return;
+      let prev = null, next = null;
+      for(let k=i-1; k>=0; k--){ if(entries[k].d){ prev = entries[k].d.getTime(); break; } }
+      for(let k=i+1; k<entries.length; k++){ if(entries[k].d){ next = entries[k].d.getTime(); break; } }
+      if(prev === null && next === null) return;
+      const DAY = 86400000;
+      const lo = (prev !== null && next !== null) ? Math.min(prev, next) : (prev !== null ? prev : next);
+      const hi = (prev !== null && next !== null) ? Math.max(prev, next) : lo;
+      const tol = (prev !== null && next !== null) ? 7*DAY : 30*DAY;
+      const scored = e.repair.map(c => { const t = c.getTime(); return { c, dist: t < lo ? lo - t : (t > hi ? t - hi : 0) }; })
+        .filter(x => x.dist <= tol).sort((a,b) => a.dist - b.dist);
+      if(scored.length === 1 || (scored.length > 1 && scored[0].dist < scored[1].dist)){
+        e.d = scored[0].c; e.inferred = true;
+        autoFixNotes.push(`已自動修正表頭「${e.text}」→ ${fmtDateShort(e.d)}（日或月多打了數字，已依前後欄日期判斷；建議修正 Excel 原始表頭）`);
       }
     });
     // 年份格式異常的表頭（例如 02-10-20262）已依前後欄推定年份，記下來提醒使用者修正原始表頭
