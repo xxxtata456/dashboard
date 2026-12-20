@@ -131,7 +131,7 @@ function renderNotices(errorText, items){
   if(lastNotice.errorText) html += `<div style="white-space:pre-wrap;">${escapeHtml(lastNotice.errorText)}</div>`;
   if(visible.length > 0){
     html += `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; ${lastNotice.errorText ? 'margin-top:14px;' : ''}">` +
-      `<div style="font-weight:700;">⚠ 資料格式提醒</div>` +
+      `<div style="font-weight:700;">⚠ 資料提醒</div>` +
       (visible.length > 1 ? `<button class="delist-btn" onclick="ackFormatWarning(-1)">全部確認，不再提醒</button>` : '') +
       `</div>`;
     html += visible.map((it, i) =>
@@ -664,7 +664,7 @@ function renderFormatAckSettings(){
   if(!el){
     const anchor = document.getElementById('settingsDateFixList');
     if(!anchor) return;
-    anchor.insertAdjacentHTML('afterend', '<div class="section-title" style="margin-top:24px;"><span class="num">G</span><h2>已關閉的資料格式提醒</h2></div><div class="ledger" id="settingsFormatAckList"></div>');
+    anchor.insertAdjacentHTML('afterend', '<div class="section-title" style="margin-top:24px;"><span class="num">G</span><h2>已關閉的資料提醒</h2></div><div class="ledger" id="settingsFormatAckList"></div>');
     el = document.getElementById('settingsFormatAckList');
   }
   const keys = Array.from(loadFormatAckSet());
@@ -786,7 +786,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v12-20261219';
+const BUILD_TAG = 'v15-20261219';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -874,6 +874,7 @@ function parseArchiveSheet(rows){
   if(cShipDate < 0 || cShipQty < 0) throw new Error('找不到「出貨日期／數量」欄位');
   const num = (v) => parseFloat(String(v).replace(/,/g,'')) || 0;
   const shipments = [], orderMap = new Map();
+  let badShip = 0;
   for(let i=hi+1; i<rows.length; i++){
     const row = rows[i];
     const code = cCode >= 0 ? String(row[cCode]||'').trim() : '';
@@ -886,6 +887,7 @@ function parseArchiveSheet(rows){
     const od = cDate >= 0 ? toDateObj(row[cDate]) : null;
     const sd = toDateObj(row[cShipDate]);
     const rowKey = `${code}|${name}|${od ? fmtISO(od) : ''}|${qty}|${price}`;
+    if(shipQty > 0 && !sd) badShip++;
     if(shipQty > 0 && sd){
       shipments.push({ code, name, price, qty: shipQty, amount: price * shipQty, date: fmtDateShort(sd), dateObj: sd, monthKey: monthKeyOf(sd),
         orderDateObj: od, headerText: null, headerConsistent: true, colLetter: '', rowNo: i+1, rowKey, src: 'archive' });
@@ -897,7 +899,7 @@ function parseArchiveSheet(rows){
       else if(sd && (!o.lastShipDateObj || sd > o.lastShipDateObj)) o.lastShipDateObj = sd;
     }
   }
-  return { shipments, orders: Array.from(orderMap.values()) };
+  return { shipments, orders: Array.from(orderMap.values()), badShip };
 }
 
 function mergeArchive(main, arch){
@@ -942,6 +944,7 @@ function parseWorkbookFor(c, buf){
       arch.orders.forEach(it => it.customerLabel = c.label);
       arch.shipments.forEach(it => it.customerLabel = c.label);
       mergeArchive(result, arch);
+      if(arch.badShip > 0) result.warnings.push(`歷史分頁有 ${arch.badShip} 列的出貨日期無法辨識（或日期異常），這幾列的出貨沒有計入`);
     }catch(e){
       result.warnings.push(`歷史分頁「${archName}」讀取失敗，未併入：${e.message || e}`);
     }
@@ -1192,7 +1195,7 @@ function parseLedger(rows){
     // 依前一欄（沒有的話依後一欄）的日期，挑最接近的年份補上，因為出貨欄是照日期順序排列的
     const entries = [];
     for(let c = colDivider+1; c < headerRow.length; c++){
-      const text = String(headerRow[c]).trim();
+      const text = (headerRaw[c] instanceof Date) ? fmtDateShort(headerRaw[c]) : String(headerRow[c]).trim();
       if(text === '') continue;
       const d = toDateObj(headerRaw[c]);
       const dm = d ? null : parseDayMonth(text);
@@ -1206,6 +1209,24 @@ function parseLedger(rows){
         if(!best || Math.abs(cand - ref) < Math.abs(best - ref)) best = cand;
       }
       return best;
+    };
+    // 這一欄出貨所對應的訂單日期（中位數）：出貨日期通常在訂單日期之後不久，可以拿來交叉驗證表頭日期
+    const orderMedianCache = new Map();
+    const orderMedianOfCol = (c) => {
+      if(orderMedianCache.has(c)) return orderMedianCache.get(c);
+      const ods = [];
+      for(let r = headerRowIdx+1; r < rows.length; r++){
+        const raw = rows[r][c];
+        if(raw === '' || raw === null || raw === undefined) continue;
+        const q = parseFloat(String(raw).replace(/,/g,''));
+        if(!q || q <= 0) continue;
+        const od = colDate >= 0 ? toDateObj(rows[r][colDate]) : null;
+        if(od) ods.push(od.getTime());
+      }
+      ods.sort((a,b) => a-b);
+      const med = ods.length ? ods[Math.floor(ods.length/2)] : null;
+      orderMedianCache.set(c, med);
+      return med;
     };
     let ref = null;
     entries.forEach(e => {                       // 順向：參照前一欄
@@ -1241,20 +1262,19 @@ function parseLedger(rows){
       const scored = e.repair.map(c => { const t = c.getTime(); return { c, dist: t < lo ? lo - t : (t > hi ? t - hi : 0) }; })
         .filter(x => x.dist <= tol).sort((a,b) => a.dist - b.dist);
       if(scored.length === 1 || (scored.length > 1 && scored[0].dist < scored[1].dist)){
-        e.d = scored[0].c; e.inferred = true;
-        autoFixNotes.push(`已自動修正表頭「${e.text}」→ ${fmtDateShort(e.d)}（日或月多打了數字，已依前後欄日期判斷；建議修正 Excel 原始表頭）`);
+        e.d = scored[0].c; e.inferred = true; e.fixType = 'repair';
       }
     });
     // 年份格式異常的表頭（例如 02-10-20262）已依前後欄推定年份，記下來提醒使用者修正原始表頭
-    entries.forEach(e => {
-      if(e.d && e.yearTypo) autoFixNotes.push(`已自動修正表頭「${e.text}」→ ${fmtDateShort(e.d)}（年份格式異常，已依前後欄日期推定；建議修正 Excel 原始表頭）`);
-    });
-    // 年份打錯但格式正常的表頭（例如 02-10-2062、02-10-2025 夾在 2026 的欄位中間）：
-    // 離群判斷（避免把正常欄位誤改）：
-    //   ・夾在中間的欄：前後兩欄日期彼此接近（60 天內），這一欄卻偏離它們半年以上
-    //   ・頭尾的欄：唯一的鄰居位在一群接近的日期裡（跟它的下一個鄰居 60 天內），這一欄卻偏離鄰居半年以上
-    // 修正：換成鄰近欄位的年份後，要剛好落在前後欄之間才採用；月份或日打錯的（例如 02-01 應為 02-10）不在此列，
-    // 仍交給「日期異常待人工審核」處理
+    entries.forEach(e => { if(e.d && e.yearTypo) e.fixType = 'yearTypo'; });
+    // 順序不符的表頭（日期格式沒問題，但跟前後欄的順序對不上）：
+    //   例如 02-10-2062／02-10-2025 夾在 2026 的欄位中間（年份打錯）、23-11-2024 夾在 2024/10/21～26 之間（月份打錯）。
+    // 判斷是否可疑：
+    //   ・夾在中間的欄：前後兩欄日期彼此接近（45 天內），這一欄卻落在它們之外超過 10 天
+    //   ・頭尾的欄：唯一的鄰居位在一群接近的日期裡（跟它的下一個鄰居 45 天內），這一欄卻離鄰居超過 60 天
+    // 修正：只改「一個欄位」（月份、年份，或日月對調），改完必須剛好落在前後欄之間才採用；
+    //   有訂單日期可對照時，用「這一欄出貨對應的訂單日期」挑最接近的，而且不能比原本的日期更偏離訂單日期
+    //   （訂單日期反而支持原本的日期，就不改）；沒有訂單日期可對照時，要剛好只有一個候選才修
     {
       const DAY = 86400000;
       const resolved = entries.filter(e => e.d);
@@ -1264,33 +1284,94 @@ function parseLedger(rows){
         if(e.inferred) return;
         const t = snap[idx];
         const hasP = idx > 0, hasN = idx < resolved.length-1;
-        let ref = null, lo = null, hi = null, interior = false;
+        let lo, hi, interior = false;
         if(hasP && hasN){
           const p = snap[idx-1], n = snap[idx+1];
-          if(Math.abs(p - n) > 60*DAY) return;
+          if(Math.abs(p - n) > 45*DAY) return;
           lo = Math.min(p, n); hi = Math.max(p, n);
-          if(Math.min(Math.abs(t - lo), Math.abs(t - hi)) <= 200*DAY && !(t < lo || t > hi)) return;
-          if(t >= lo - 200*DAY && t <= hi + 200*DAY) return;
+          const outside = t < lo ? lo - t : (t > hi ? t - hi : 0);
+          if(outside <= 10*DAY) return;
           interior = true;
         } else {
           const qi = hasP ? idx-1 : idx+1, q2i = hasP ? idx-2 : idx+2;
           if(qi < 0 || qi >= snap.length || q2i < 0 || q2i >= snap.length) return;
           const q = snap[qi], q2 = snap[q2i];
-          if(Math.abs(q - q2) > 60*DAY) return;
-          if(Math.abs(t - q) <= 200*DAY) return;
+          if(Math.abs(q - q2) > 45*DAY) return;
+          if(Math.abs(t - q) <= 60*DAY) return;
           lo = hi = q;
         }
-        const cand = nearestYear({ day: e.d.getDate(), month: e.d.getMonth()+1 }, new Date((lo+hi)/2));
-        if(!cand) return;
-        const tc = cand.getTime();
-        const ok = interior ? (tc >= lo - 7*DAY && tc <= hi + 7*DAY) : (Math.abs(tc - lo) <= 45*DAY);
-        if(ok) fixes.push({ e, cand });
+        const y = e.d.getFullYear(), mo = e.d.getMonth(), dy = e.d.getDate();
+        const cands = new Map();
+        const add = (dt) => { if(dt && !isNaN(dt) && dt.getTime() !== t && dt.getFullYear() >= 2000) cands.set(dt.getTime(), dt); };
+        for(let m2=0; m2<12; m2++){ const dt = new Date(y, m2, dy); if(dt.getMonth() === m2) add(dt); }          // 月份打錯
+        if(dy <= 12){ const dt = new Date(y, dy-1, mo+1); if(dt.getMonth() === dy-1) add(dt); }                  // 日、月對調
+        for(let k=-3; k<=3; k++){ const dt = new Date(y+k, mo, dy); if(dt.getMonth() === mo) add(dt); }          // 年份打錯
+        add(nearestYear({ day: dy, month: mo+1 }, new Date((lo+hi)/2)));                                         // 換成鄰近欄位的年份
+        const tol = interior ? 3*DAY : 30*DAY;
+        let ok = Array.from(cands.values()).filter(c => { const tc = c.getTime(); const dd = tc < lo ? lo - tc : (tc > hi ? tc - hi : 0); return dd <= tol; });
+        const med = orderMedianOfCol(e.c);
+        if(med !== null){
+          const dOrig = Math.abs(t - med) / DAY;
+          ok = ok.filter(c => { const dc = Math.abs(c.getTime() - med) / DAY; return dc <= 200 && dc <= dOrig + 7; });
+          ok.sort((a,b) => Math.abs(a.getTime() - med) - Math.abs(b.getTime() - med));
+          if(ok.length > 1 && Math.abs(Math.abs(ok[0].getTime() - med) - Math.abs(ok[1].getTime() - med)) < 3*DAY) return; // 不確定是哪一個，不猜
+        } else if(ok.length !== 1){ return; }
+        if(ok.length === 0) return;
+        const nb = (lo === hi) ? fmtDateShort(new Date(lo)) : `${fmtDateShort(new Date(lo))}～${fmtDateShort(new Date(hi))}`;
+        fixes.push({ e, cand: ok[0], nb });
       });
-      fixes.forEach(({ e, cand }) => {
-        autoFixNotes.push(`已自動修正表頭「${e.text}」→ ${fmtDateShort(cand)}（年份與前後欄不符，已依前後欄推定；建議修正 Excel 原始表頭）`);
-        e.d = cand; e.inferred = true;
+      fixes.forEach(({ e, cand, nb }) => { e.origD = e.d; e.d = cand; e.inferred = true; e.fixType = 'outlier'; e.nbText = nb; });
+    }
+    // 完全無法辨識的表頭（例如 18-08-1900）：前後兩欄的日期很接近（14 天內），而且這一欄出貨所對應的訂單日期
+    // 落在它們之間（誤差 7 天內），就用訂單日期推定；沒有把握就維持警告
+    entries.forEach((e, i) => {
+      if(e.d || IGNORED_SHIP_HEADERS.some(k => e.text.includes(k))) return;
+      let prev = null, next = null;
+      for(let k=i-1; k>=0; k--){ if(entries[k].d){ prev = entries[k].d.getTime(); break; } }
+      for(let k=i+1; k<entries.length; k++){ if(entries[k].d){ next = entries[k].d.getTime(); break; } }
+      if(prev === null || next === null) return;
+      const DAY = 86400000;
+      if(Math.abs(prev - next) > 14*DAY) return;
+      const med = orderMedianOfCol(e.c);
+      if(med === null) return;
+      const lo = Math.min(prev, next), hi = Math.max(prev, next);
+      if(med < lo - 7*DAY || med > hi + 7*DAY) return;
+      const t = Math.min(hi, Math.max(lo, med));
+      const d0 = new Date(t);
+      e.d = new Date(d0.getFullYear(), d0.getMonth(), d0.getDate());
+      e.inferred = true; e.fixType = 'evidence';
+      e.nbText = (lo === hi) ? fmtDateShort(new Date(lo)) : `${fmtDateShort(new Date(lo))}～${fmtDateShort(new Date(hi))}`;
+    });
+    // 交叉驗證：出貨日期通常在訂單日期之後不久。拿「這一欄出貨所對應的訂單日期」的中位數來檢查推定結果——
+    // 如果推定的日期離它超過 200 天，而換成原始表頭日期、或前一年／後一年就吻合，就改用吻合的那個
+    // （避免前後欄本身不可靠，或欄位剛好放錯位置時，把原本正確的表頭改錯）
+    {
+      const DAY = 86400000;
+      entries.forEach(e => {
+        if(!e.d || !e.inferred) return;
+        const med = orderMedianOfCol(e.c);
+        if(med === null) return;
+        const dist = (d) => Math.abs(d.getTime() - med) / DAY;
+        if(dist(e.d) <= 200) return;
+        const alts = [];
+        if(e.origD) alts.push(e.origD);
+        [-1, 1].forEach(k => { const a = new Date(e.d.getFullYear()+k, e.d.getMonth(), e.d.getDate()); if(a.getMonth() === e.d.getMonth()) alts.push(a); });
+        const best = alts.map(a => ({ a, dd: dist(a) })).filter(x => x.dd <= 200).sort((x,y) => x.dd - y.dd)[0];
+        if(!best) return;
+        if(e.origD && best.a.getTime() === e.origD.getTime()){ e.d = e.origD; e.inferred = false; e.fixType = null; } // 原始表頭才是對的：還原，不算修正
+        else { e.d = best.a; e.evidenceAdj = true; }
       });
     }
+    entries.forEach(e => {
+      if(!e.d || !e.fixType) return;
+      const gapDays = e.origD ? Math.abs(e.origD - e.d) / 86400000 : 0;
+      const gapText = gapDays >= 300 ? `約 ${Math.max(1, Math.round(gapDays/365))} 年` : (gapDays >= 45 ? `約 ${Math.round(gapDays/30)} 個月` : `${Math.round(gapDays)} 天`);
+      const why = e.fixType === 'yearTypo' ? '年份格式異常，已依前後欄日期推定'
+        : (e.fixType === 'repair' ? '日或月多打了數字，已依前後欄日期判斷'
+        : (e.fixType === 'evidence' ? `這不是合理的日期；前後欄是 ${e.nbText}，已對照這一欄的訂單日期推定`
+        : `日期格式本身沒問題，但前後欄是 ${e.nbText}，跟這一欄差了${gapText}，疑似年份或月份打錯，已改成與前後欄相符的日期`));
+      autoFixNotes.push(`已自動修正表頭「${e.text}」→ ${fmtDateShort(e.d)}（${why}${e.evidenceAdj ? '，並對照訂單日期調整' : ''}；建議修正 Excel 原始表頭）`);
+    });
     entries.forEach(e => {
       if(e.d){
         shipCols.push({ idx:e.c, dateObj:e.d, monthKey:`${e.d.getFullYear()}-${String(e.d.getMonth()+1).padStart(2,'0')}`, dateStr: fmtDateShort(e.d),
@@ -1377,7 +1458,7 @@ function parseLedger(rows){
 }
 
 /* 將儲存格原始值（可能是 Date 物件／Excel 序號／文字字串）統一轉成 Date 物件，失敗回傳 null */
-function toDateObj(raw){
+function toDateObjRaw(raw){
   if(raw === null || raw === undefined || raw === '') return null;
   const mk = (y, mo, d) => (mo < 1 || mo > 12 || d < 1 || d > 31) ? null : new Date(y, mo-1, d);
   if(raw instanceof Date){
@@ -1403,6 +1484,12 @@ function toDateObj(raw){
     return mk(yr, +m[2], +m[1]);
   }
   return null;
+}
+
+// 年份小於 2000 的一律當作無法辨識（Excel 裡的小數字，例如 220，格式化成日期會變成 1900 年，不是真正的日期）
+function toDateObj(raw){
+  const d = toDateObjRaw(raw);
+  return (d && d.getFullYear() >= 2000) ? d : null;
 }
 
 function fmtISO(d){
