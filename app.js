@@ -40,12 +40,14 @@ const CUSTOMERS = [
   { label: '綠平福 BÌNH PHƯỚC XANH', brandCn: '綠平福 BÌNH PHƯỚC XANH', brandVn: 'ĐƠN HÀNG BÌNH PHƯỚC XANH · 訂單儀表板', query: 'BÌNH PHƯỚC XANH', inactive: true },
   { label: '展越 CHAIN YARN', brandCn: '展越 CHAIN YARN', brandVn: 'ĐƠN HÀNG CHAIN YARN · 訂單儀表板', query: 'CHAIN YARN' },
   { label: '百和 PAI HO', brandCn: '百和 PAI HO', brandVn: 'ĐƠN HÀNG PAI HO · 訂單儀表板', query: '百和' },
-  { label: '百宏 PAI HONG', brandCn: '百宏 PAI HONG', brandVn: 'ĐƠN HÀNG PAI HONG · 訂單儀表板', query: '百宏）',
+  { label: '百宏 PAI HONG', brandCn: '百宏 PAI HONG', brandVn: 'ĐƠN HÀNG PAI HONG · 訂單儀表板', query: '百宏）', altQueries: ['百宏'],
+    // 嚴格區分「百宏」和「百宏成衣」是兩家客戶：百宏的檔名不能含「成衣」，百宏成衣的檔名一定要含「成衣」
+    exclude: ['成衣'],
     // 「HT-RC bs/THIOUREA DIOXIDE」跟「THIOUREA DIOXIDE」是同一個產品，只是品名寫法不同（多了簡稱前綴），
     // 品名含有這個關鍵字就視為同一產品（只在百宏這個客戶內生效，不影響其他客戶）
     nameMergeRules: ['THIOUREA DIOXIDE']
   },
-  { label: '百宏成衣 PAI HONG-3B', brandCn: '百宏成衣 PAI HONG-3B', brandVn: 'ĐƠN HÀNG PAI HONG-3B · 訂單儀表板', query: '百宏成衣' },
+  { label: '百宏成衣 PAI HONG-3B', brandCn: '百宏成衣 PAI HONG-3B', brandVn: 'ĐƠN HÀNG PAI HONG-3B · 訂單儀表板', query: '百宏成衣', mustInclude: ['成衣'] },
   { label: '鼎峰 PARAMOUNT', brandCn: '鼎峰 PARAMOUNT', brandVn: 'ĐƠN HÀNG PARAMOUNT · 訂單儀表板', query: 'PARAMOUNT' },
   { label: '日鼎 RADIAN', brandCn: '日鼎 RADIAN', brandVn: 'ĐƠN HÀNG RADIAN · 訂單儀表板', query: 'RADIAN' },
   { label: '順利發 THUẬN LỢI PHÁT', brandCn: '順利發 THUẬN LỢI PHÁT', brandVn: 'ĐƠN HÀNG THUẬN LỢI PHÁT · 訂單儀表板', query: 'THUẬN LỢI PHÁT', inactive: true },
@@ -786,7 +788,7 @@ async function driveFetch(url){
   return res;
 }
 
-const BUILD_TAG = 'v15-20261219';
+const BUILD_TAG = 'v16-20261219';
 function showFatal(msg){
   // 儀表板已顯示就寫在錯誤框，否則寫在登入畫面，避免出錯時整個頁面「沒反應」卻看不到原因
   const dash = document.getElementById('dash');
@@ -979,7 +981,7 @@ async function loadData(){
   const c = currentCustomer;
   setSyncStatus('loading', '讀取中…');
   try{
-    const fileInfo = await findFile(c.query);
+    const fileInfo = await findFile(c.query, c);
     if(seq !== loadSeq) return;
     recordSourceFile(c.label, c.query, fileInfo);
     const buf = await downloadFile(fileInfo);
@@ -998,6 +1000,18 @@ async function loadData(){
   }
 }
 
+// 同一個檔案被兩家以上客戶抓到時：保留關鍵字最長的那家（同長度則依客戶清單順序），其餘標記 dropped
+function dedupeByFile(results){
+  const byFile = new Map();
+  results.forEach(r => { (byFile.get(r.fileId) || byFile.set(r.fileId, []).get(r.fileId)).push(r); });
+  byFile.forEach(list => {
+    if(list.length < 2) return;
+    list.sort((a,b) => (b.c.query.length - a.c.query.length) || (CUSTOMERS.indexOf(a.c) - CUSTOMERS.indexOf(b.c)));
+    list.slice(1).forEach(r => { r.dropped = `抓到的檔案「${r.fileName}」同時被「${list[0].c.label}」使用，同一個檔案只能屬於一家客戶，這家客戶本次不計入。請在客戶設定用檔名關鍵字／排除規則區分。`; });
+  });
+  return results;
+}
+
 async function loadAllCustomers(seq){
   // 已停止合作的客戶不再讀取，加快總覽速度；資料還是保留在他們自己的分頁裡，隨時可以手動點進去看
   const realCustomers = CUSTOMERS.filter(c => !c.isAggregate && !isCustomerInactive(c));
@@ -1005,18 +1019,17 @@ async function loadAllCustomers(seq){
   const allShipments = [];
   const failed = [];
   const warned = [];
+  const results = [];
   let completed = 0;
   const CONCURRENCY = 6;
   setSyncStatus('loading', `讀取中…（0/${realCustomers.length}）`);
   const fetchOne = async (c) => {
     try{
-      const fileInfo = await findFile(c.query);
+      const fileInfo = await findFile(c.query, c);
       recordSourceFile(c.label, c.query, fileInfo);
       const buf = await downloadFile(fileInfo);
       const { orders, shipments, warnings } = parseWorkbookFor(c, buf);
-      warnings.forEach(w => warned.push({ label: c.label, text: w }));
-      allOrders.push(...orders);
-      allShipments.push(...shipments);
+      results.push({ c, fileId: fileInfo.id, fileName: fileInfo.name, orders, shipments, warnings });
     } catch(err){
       console.error(c.label, err);
       failed.push({ label: c.label, message: (err && err.message) ? err.message : String(err) });
@@ -1034,6 +1047,13 @@ async function loadAllCustomers(seq){
   };
   await Promise.all(Array.from({length: Math.min(CONCURRENCY, realCustomers.length)}, worker));
   if(seq !== loadSeq) return; // 期間使用者已切換到別的客戶，這次的結果作廢
+  // 保險：同一個檔案只能屬於一家客戶。兩家客戶抓到同一個檔案時，只留關鍵字比較長（比較精確）的那一家，另一家列為失敗，絕不重複計算
+  dedupeByFile(results).forEach(r => {
+    if(r.dropped){ failed.push({ label: r.c.label, message: r.dropped }); return; }
+    r.warnings.forEach(w => warned.push({ label: r.c.label, text: w }));
+    allOrders.push(...r.orders);
+    allShipments.push(...r.shipments);
+  });
   try{
     saveLastFetchFailures(failed);
     const errorText = failed.length > 0 ? '以下客戶讀取失敗，總覽數字不包含這些客戶（詳細原因可以到「設定管理」分頁查看）：\n' + failed.map(f=>f.label).join('、') : '';
@@ -1052,24 +1072,55 @@ const SHEET_MIMES = [
   'application/vnd.google-apps.spreadsheet'
 ];
 
-async function findFile(query){
-  // 檔名可能是 NFC 或 NFD 編碼（越南文變音符號常見），兩種都試；只取 Excel／Google 試算表，排除資料夾與 ~$ 暫存檔
-  const variants = Array.from(new Set([query.normalize('NFC'), query.normalize('NFD')]));
-  let files = [];
-  for(const v of variants){
-    const esc = v.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-    const q = encodeURIComponent(`name contains '${esc}' and trashed = false and mimeType != 'application/vnd.google-apps.folder'`);
-    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime)&pageSize=30&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
-    const res = await driveFetch(url);
-    if(!res.ok) throw new Error('搜尋檔案失敗 (HTTP ' + res.status + ')');
-    const data = await res.json();
-    files = (data.files || []).filter(f => SHEET_MIMES.includes(f.mimeType) && !f.name.startsWith('~$'));
-    if(files.length > 0) break;
+/* 檔名篩選規則（讓不同客戶嚴格區分，不會抓到同一個檔案）：
+   ・exclude：檔名含有任何一個就排除（例如百宏排除「成衣」）
+   ・mustInclude：檔名必須全部含有
+   ・自動排除：如果別家客戶的關鍵字比本家更長、而且包含本家關鍵字（例如「百宏」vs「百宏成衣」），也自動排除別家的檔案
+   ・altQueries：主要關鍵字找不到檔案時，依序改用這些備用關鍵字再找 */
+function fileRulesFor(cfg){
+  const exclude = [ ...((cfg && cfg.exclude) || []) ];
+  const mustInclude = [ ...((cfg && cfg.mustInclude) || []) ];
+  if(cfg && cfg.query){
+    CUSTOMERS.forEach(o => {
+      if(o !== cfg && !o.isAggregate && o.query && o.query.length > cfg.query.length && o.query.includes(cfg.query)) exclude.push(o.query);
+    });
   }
-  if(files.length === 0) throw new Error('找不到名稱包含「' + query + '」的 Excel／試算表檔案');
+  return { exclude, mustInclude };
+}
+function filterByRules(files, rules){
+  const norm = (x) => String(x).normalize('NFC').toLowerCase();
+  return files.filter(f => {
+    const n = norm(f.name);
+    return rules.mustInclude.every(t => n.includes(norm(t))) && !rules.exclude.some(t => n.includes(norm(t)));
+  });
+}
+
+async function findFile(query, cfg){
+  // 檔名可能是 NFC 或 NFD 編碼（越南文變音符號常見），兩種都試；只取 Excel／Google 試算表，排除資料夾與 ~$ 暫存檔
+  const rules = fileRulesFor(cfg);
+  const queries = [query, ...((cfg && cfg.altQueries) || [])];
+  let files = [], usedQuery = query;
+  outer:
+  for(const qStr of queries){
+    const variants = Array.from(new Set([qStr.normalize('NFC'), qStr.normalize('NFD')]));
+    for(const v of variants){
+      const esc = v.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+      const q = encodeURIComponent(`name contains '${esc}' and trashed = false and mimeType != 'application/vnd.google-apps.folder'`);
+      const url = `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime)&pageSize=30&supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=allDrives`;
+      const res = await driveFetch(url);
+      if(!res.ok) throw new Error('搜尋檔案失敗 (HTTP ' + res.status + ')');
+      const data = await res.json();
+      files = filterByRules((data.files || []).filter(f => SHEET_MIMES.includes(f.mimeType) && !f.name.startsWith('~$')), rules);
+      if(files.length > 0){ usedQuery = qStr; break outer; }
+    }
+  }
+  if(files.length === 0){
+    const ruleText = (rules.exclude.length ? `，且檔名不含「${rules.exclude.join('、')}」` : '') + (rules.mustInclude.length ? `，且檔名要含「${rules.mustInclude.join('、')}」` : '');
+    throw new Error('找不到名稱包含「' + query + '」' + ruleText + '的 Excel／試算表檔案');
+  }
   files.sort((a,b) => new Date(b.modifiedTime) - new Date(a.modifiedTime));
   const best = files[0];
-  return { id: best.id, name: best.name, mimeType: best.mimeType, modifiedTime: best.modifiedTime, candidates: files.map(f => f.name) };
+  return { id: best.id, name: best.name, mimeType: best.mimeType, modifiedTime: best.modifiedTime, candidates: files.map(f => f.name), usedQuery };
 }
 
 async function downloadFile(fileInfo){
